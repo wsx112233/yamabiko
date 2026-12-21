@@ -523,7 +523,19 @@ show_menu() {
     read -r -p "请选择 [0-6]: " choice
 
     case "$choice" in
-      1) UPGRADE=1; do_install; UPGRADE=0; read -r -p "按回车继续..." _ ;;
+      1)
+        if is_installed; then
+          warn "节点已安装，为防止误操作已拦截重复安装"
+          read -r -p "确认执行原地升级（保留现有密钥和配置）？[y/N]: " up_ans
+          case "$up_ans" in
+            [yY]*) UPGRADE=1; do_install; UPGRADE=0 ;;
+            *) echo "已取消" ;;
+          esac
+        else
+          do_install
+        fi
+        read -r -p "按回车继续..." _
+        ;;
       2)
         read -r -p "节点名 [留空沿用]: " NAME
         read -r -p "UDP 端口 [默认 15300]: " PORT
