@@ -5,6 +5,20 @@
 #   bash yamabiko-node-install.sh                     # 交互式菜单（TTY）或默认安装
 #   bash yamabiko-node-install.sh [选项]
 #   bash yamabiko-node-install.sh --status | --link | --uninstall [--purge-fw] [--dry-run]
+#
+# 选项:
+#   --name NAME         节点名（分享链接 # 后面），默认沿用已装的或 hostname[cite: 1]
+#   --port N            UDP 监听端口，默认 15300[cite: 1]
+#   --hop A-B           端口跳跃范围，默认 15000-15999；--hop off 关闭[cite: 1]
+#   --sni NAME          握手伪装域名（look quic 的 look-site），默认 www.cloudflare.com[cite: 1]
+#   --look quic|off     握手伪装，默认 quic；off 改回 -obfs -obfs-prefix none[cite: 1]
+#   --tun-addr CIDR     节点 TUN 内网地址，默认 10.9.0.1/24；可逗号加 IPv6[cite: 1]
+#   --password PW       连接密钥，默认随机（重跑保留原有密钥）[cite: 1]
+#   --wan-if IF         WAN 网卡，默认取默认路由的网卡[cite: 1]
+#   --allow-conflict    允许在检测到外部网段/端口冲突时继续（默认安全中止）
+#   --purge-fw          卸载时尝试移除本脚本添加的 UFW 放行规则
+#   --dry-run           仅做预检与动作预览，不修改系统
+#   -h, --help          本帮助[cite: 1]
 set -euo pipefail
 
 BIN_BASE="${YAMABIKO_BIN_BASE:-https://dl.1122275.xyz/yamabiko-node}"
@@ -67,7 +81,7 @@ atomic_write() {
 # -------- IPv6 优先探测与下载辅助 --------
 detect_public_ip() {
   local v6="" v4=""
-  # 1. 优先公网 IPv6（排除 loopback / link-local / ULA）
+  # 1. 优先探测公网 IPv6（过滤 loopback / link-local / ULA）
   v6=$(curl -6 -fsS --max-time 5 https://api64.ipify.org 2>/dev/null || true)
   case "$v6" in
     *:*)
@@ -135,6 +149,7 @@ check_conflicts() {
   tun4="${tun_addr%%,*}"
   prefix="${tun4%.*}"
 
+  # 检查已有非 tsub0 的同网段路由
   if ip -4 route show 2>/dev/null | grep -qE "(^|[[:space:]])${prefix}\.[0-9]+/[0-9]+([[:space:]]|$)" \
      && ! ip -4 route show dev tsub0 2>/dev/null | grep -qE "${prefix}\."; then
     if [ "$ALLOW_CONFLICT" -eq 1 ]; then
@@ -144,6 +159,7 @@ check_conflicts() {
     fi
   fi
 
+  # 检查 UDP 端口占用（自动放行 tsubasa-tun 自身，拦截其他业务进程）
   if command -v ss >/dev/null 2>&1; then
     proc_info=$(ss -H -lunp "sport = :${port}" 2>/dev/null || true)
     if [ -n "$proc_info" ]; then
@@ -292,7 +308,7 @@ EOF
   if [ "$DRY_RUN" -eq 0 ]; then
     atomic_write "$NETSH" 755 <<EOF
 #!/bin/sh
-# tsubasa-net: 端口跳跃重定向 + tsub0 FORWARD 放行（幂等）
+# tsubasa-net: 端口跳跃重定向 + tsub0 FORWARD 放行（幂等；由 yamabiko-node-install.sh 生成）
 PORT=$PORT
 PORTS=$portrange
 HOP="$hopt"
@@ -301,7 +317,7 @@ WAN_IF="$WAN_IF"
 if [ -n "\$HOP" ]; then
   if command -v nft >/dev/null 2>&1; then
     nft delete table ip tsubasa_hop 2>/dev/null || true
-    printf 'table ip tsubasa_hop {\n\tchain prerouting {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n\t\tiifname "%s" udp dport %s counter redirect to :%s\n\t}\n}\n' "\$WAN_IF" "\$HOPN" "\$PORTS" | nft -f -
+    printf 'table ip tsubasa_hop {\n\tchain prerouting {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n\t\tiifname "%s" udp dport %s counter redirect to :%s comment "tsubasa-tun"\n\t}\n}\n' "\$WAN_IF" "\$HOPN" "\$PORTS" | nft -f -
   else
     iptables -t nat -C PREROUTING -i "\$WAN_IF" -p udp -m multiport --dports "\$HOP" -j REDIRECT --to-ports "\$PORT" 2>/dev/null \\
       || iptables -t nat -A PREROUTING -i "\$WAN_IF" -p udp -m multiport --dports "\$HOP" -j REDIRECT --to-ports "\$PORT"
@@ -355,7 +371,7 @@ EOF
     sleep 0.5
   done
   if [ -z "$ok" ]; then
-    warn "服务未正常启动，尝试回滚二进制并输出日志:"
+    warn "服务未正常启动，尝试回滚二进制并输出最近日志:"
     if [ -f "${BIN}.bak" ]; then
       mv -f "${BIN}.bak" "$BIN"
       systemctl restart "$SVC" 2>/dev/null || true
@@ -404,27 +420,41 @@ do_uninstall() {
   run_cmd systemctl stop "$SVC" 2>/dev/null || true
   run_cmd systemctl disable "$SVC" 2>/dev/null || true
 
+  # 清理 iptables 规则（含兼容历史多条重复规则）
   if [ -n "$port" ] && [ -n "$wan" ] && [ -n "$hop" ] && [ "$hop" != "off" ]; then
-    run_cmd iptables -t nat -D PREROUTING -i "$wan" -p udp -m multiport --dports "${hop/-/:}" -j REDIRECT --to-ports "$port" 2>/dev/null || true
+    while iptables -t nat -C PREROUTING -i "$wan" -p udp -m multiport --dports "${hop/-/:}" -j REDIRECT --to-ports "$port" 2>/dev/null; do
+      run_cmd iptables -t nat -D PREROUTING -i "$wan" -p udp -m multiport --dports "${hop/-/:}" -j REDIRECT --to-ports "$port" 2>/dev/null || break
+    done
   fi
-  if command -v nft >/dev/null 2>&1 && nft list table ip tsubasa_hop >/dev/null 2>&1; then
-    run_cmd nft delete table ip tsubasa_hop 2>/dev/null || true
-  fi
-  run_cmd iptables -D FORWARD -i tsub0 -j ACCEPT 2>/dev/null || true
-  run_cmd iptables -D FORWARD -o tsub0 -j ACCEPT 2>/dev/null || true
+  for dir in -i -o; do
+    while iptables -C FORWARD "$dir" tsub0 -j ACCEPT 2>/dev/null; do
+      run_cmd iptables -D FORWARD "$dir" tsub0 -j ACCEPT 2>/dev/null || break
+    done
+  done
 
+  # 安全清理专属 nftables 表
+  if command -v nft >/dev/null 2>&1; then
+    if nft list table ip tsubasa_hop >/dev/null 2>&1; then
+      run_cmd nft delete table ip tsubasa_hop 2>/dev/null || true
+    fi
+  fi
+
+  # 可选清理 UFW 放行规则
   if [ "$PURGE_FW" -eq 1 ] && command -v ufw >/dev/null 2>&1; then
     [ -n "$port" ] && run_cmd ufw delete allow "$port"/udp 2>/dev/null || true
     [ -n "$hop" ] && [ "$hop" != "off" ] && run_cmd ufw delete allow "${hop/-/:}"/udp 2>/dev/null || true
   fi
 
+  # 清理残留虚拟网卡
   if ip link show tsub0 >/dev/null 2>&1; then
     run_cmd ip link delete tsub0 2>/dev/null || true
   fi
 
+  # 清理文件与关联目录
   run_cmd rm -f "$UNIT" "$NETSH" "$BIN" "${BIN}.bak" "${BIN}.new"
   run_cmd rm -rf "$UNIT_DROPIN_DIR" "$ENV_DIR" "$STATE_DIR"
 
+  # 仅向上安全回收确认为空的关联目录
   if [ "$DRY_RUN" -eq 0 ]; then
     rmdir_if_empty "$UNIT_DROPIN_DIR"
     rmdir_if_empty "$ENV_DIR"
@@ -463,20 +493,20 @@ show_menu() {
     read -r -p "请选择 [0-6]: " choice
 
     case "$choice" in
-      1) ALLOW_CONFLICT=1; do_install; read -r -p "按回车继续..." _ ;;
+      1) do_install; read -r -p "按回车继续..." _ ;;
       2)
         read -r -p "节点名 [留空沿用]: " NAME
         read -r -p "UDP 端口 [默认 15300]: " PORT
         read -r -p "HOP 范围 [默认 15000-15999 / off]: " HOP
         read -r -p "伪装域名 SNI [默认 www.cloudflare.com]: " SNI
         read -r -p "TUN 地址 [默认 10.9.0.1/24]: " TUN_ADDR
-        ALLOW_CONFLICT=1; do_install
+        do_install
         NAME=""; PORT=""; HOP=""; SNI=""; TUN_ADDR=""
         read -r -p "按回车继续..." _
         ;;
       3) do_status; read -r -p "按回车继续..." _ ;;
       4) as_root; print_link; read -r -p "按回车继续..." _ ;;
-      5) DRY_RUN=1; ALLOW_CONFLICT=1; do_install; DRY_RUN=0; read -r -p "按回车继续..." _ ;;
+      5) DRY_RUN=1; do_install; DRY_RUN=0; read -r -p "按回车继续..." _ ;;
       6)
         read -r -p "是否同时清理 UFW 放行规则？[y/N]: " fw_ans
         case "$fw_ans" in [yY]*) PURGE_FW=1 ;; *) PURGE_FW=0 ;; esac
@@ -507,7 +537,7 @@ while [ $# -gt 0 ]; do
     --status) ACTION=status; shift ;;
     --link) ACTION=link; shift ;;
     --uninstall) ACTION=uninstall; shift ;;
-    -h|--help) sed -n '2,12p' "$0" 2>/dev/null || true; exit 0 ;;
+    -h|--help) sed -n '2,22p' "$0" 2>/dev/null || true; exit 0 ;;
     *) die "未知参数: $1（--help 看用法）" ;;
   esac
 done
