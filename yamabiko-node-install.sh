@@ -2,22 +2,9 @@
 # yamabiko-node-install.sh — 一键在 Debian/Ubuntu（systemd）VPS 部署 tsubasa (Yamabiko) 节点
 #
 # 用法:
+#   bash yamabiko-node-install.sh                     # 交互式菜单（TTY）或默认安装
 #   bash yamabiko-node-install.sh [选项]
 #   bash yamabiko-node-install.sh --status | --link | --uninstall [--purge-fw] [--dry-run]
-#
-# 选项:
-#   --name NAME         节点名（分享链接 # 后面），默认沿用已装的或 hostname
-#   --port N            UDP 监听端口，默认 15300
-#   --hop A-B           端口跳跃范围，默认 15000-15999；--hop off 关闭
-#   --sni NAME          握手伪装域名（look quic 的 look-site），默认 www.cloudflare.com
-#   --look quic|off     握手伪装，默认 quic；off 改回 -obfs -obfs-prefix none
-#   --tun-addr CIDR     节点 TUN 内网地址，默认 10.9.0.1/24；可逗号加 IPv6
-#   --password PW       连接密钥，默认随机（重跑保留原有密钥）
-#   --wan-if IF         WAN 网卡，默认取默认路由的网卡
-#   --allow-conflict    允许在检测到网段/端口冲突时继续（默认安全中止）
-#   --purge-fw          卸载时尝试移除本脚本添加的 UFW 放行规则
-#   --dry-run           仅做预检与动作预览，不修改系统
-#   -h, --help          本帮助
 set -euo pipefail
 
 BIN_BASE="${YAMABIKO_BIN_BASE:-https://dl.1122275.xyz/yamabiko-node}"
@@ -33,7 +20,17 @@ SVC=tsubasa-tun.service
 
 NAME=""; PORT=""; HOP=""; SNI=""; LOOK=""; PASSWORD=""; WAN_IF=""; TUN_ADDR=""
 ALLOW_CONFLICT=0; PURGE_FW=0; DRY_RUN=0
-ACTION=install
+ACTION=""
+HAS_CLI_ARGS=0
+
+# 颜色与样式（非 TTY 自动降级）
+if [ -t 1 ] && [ "${TERM:-}" != "dumb" ]; then
+  C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
+  C_RED=$'\033[31m'; C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'
+  C_BLUE=$'\033[34m'; C_CYAN=$'\033[36m'
+else
+  C_RESET=""; C_BOLD=""; C_DIM=""; C_RED=""; C_GREEN=""; C_YELLOW=""; C_BLUE=""; C_CYAN=""
+fi
 
 TMP_DIRS=()
 cleanup_tmp() {
@@ -44,15 +41,16 @@ cleanup_tmp() {
 }
 trap cleanup_tmp EXIT
 
-die() { echo "错误: $*" >&2; exit 1; }
-warn() { echo "警告: $*" >&2; }
-info() { echo "== $*"; }
+die()  { echo "${C_RED}错误:${C_RESET} $*" >&2; exit 1; }
+warn() { echo "${C_YELLOW}警告:${C_RESET} $*" >&2; }
+info() { echo "${C_CYAN}==>${C_RESET} ${C_BOLD}$*${C_RESET}"; }
+ok()   { echo "${C_GREEN}✔${C_RESET} $*"; }
 as_root() { [ "$(id -u)" -eq 0 ] || die "需要 root 运行（sudo bash $0）"; }
 env_get() { sed -n "s/^$1=//p" "$ENV_FILE" 2>/dev/null | head -1; }
 
 run_cmd() {
   if [ "$DRY_RUN" -eq 1 ]; then
-    echo "[dry-run] $*"
+    echo "${C_DIM}[dry-run] $*${C_RESET}"
   else
     "$@"
   fi
@@ -66,6 +64,45 @@ atomic_write() {
   run_cmd mv -f "$tmpfile" "$target"
 }
 
+# -------- IPv6 优先探测与下载辅助 --------
+detect_public_ip() {
+  local v6="" v4=""
+  # 1. 优先公网 IPv6（排除 loopback / link-local / ULA）
+  v6=$(curl -6 -fsS --max-time 5 https://api64.ipify.org 2>/dev/null || true)
+  case "$v6" in
+    *:*)
+      case "$v6" in
+        fe80:*|fc*|fd*|::1) v6="" ;;
+      esac
+      ;;
+    *) v6="" ;;
+  esac
+  if [ -z "$v6" ]; then
+    v6=$(ip -6 -o addr show scope global 2>/dev/null \
+      | awk '{split($4,a,"/"); ip=a[1]; if(ip !~ /^(fe80|fc|fd)/){print ip; exit}}' || true)
+  fi
+  if [ -n "$v6" ]; then
+    printf '[%s]' "$v6"
+    return 0
+  fi
+
+  # 2. 回退 IPv4
+  v4=$(curl -4 -fsS --max-time 6 https://api.ipify.org 2>/dev/null || true)
+  if [ -z "$v4" ]; then
+    v4=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)
+  fi
+  printf '%s' "${v4:-<公网IP>}"
+}
+
+curl_v6_first() {
+  local out="$1" url="$2"
+  if curl -6 -fsSL --retry 2 --connect-timeout 10 -o "$out" "$url" 2>/dev/null; then
+    return 0
+  fi
+  curl -4 -fsSL --retry 3 --connect-timeout 15 -o "$out" "$url"
+}
+
+# -------- 参数与环境校验 --------
 validate_port() {
   local p="$1"
   case "$p" in (''|*[!0-9]*) return 1 ;; esac
@@ -82,37 +119,8 @@ validate_hop() {
 }
 
 check_tun_device() {
-  if [ ! -e /dev/net/tun ]; then
-    modprobe tun 2>/dev/null || true
-  fi
+  [ -e /dev/net/tun ] || modprobe tun 2>/dev/null || true
   [ -c /dev/net/tun ] || die "缺少 /dev/net/tun 设备（LXC/容器需在宿主机开启 TUN）"
-}
-
-check_conflicts() {
-  local port="$1" tun_addr="$2" tun4 prefix
-  tun4="${tun_addr%%,*}"
-  prefix="${tun4%.*}"
-
-  # 检查已有非本服务的同网段路由/地址
-  if ip -4 route show 2>/dev/null | grep -qE "(^|[[:space:]])${prefix}\.[0-9]+/[0-9]+([[:space:]]|$)" \
-     && ! ip -4 route show dev tsub0 2>/dev/null | grep -qE "${prefix}\."; then
-    if [ "$ALLOW_CONFLICT" -eq 1 ]; then
-      warn "检测到网段 ${prefix}.0/24 可能与现有路由冲突，因 --allow-conflict 继续"
-    else
-      die "网段 ${prefix}.0/24 与现有路由冲突，请用 --tun-addr 更换（或加 --allow-conflict）"
-    fi
-  fi
-
-  # 检查 UDP 端口是否已被其他进程占用
-  if command -v ss >/dev/null 2>&1; then
-    if ss -H -lun "sport = :${port}" 2>/dev/null | grep -q .; then
-      if [ "$ALLOW_CONFLICT" -eq 1 ]; then
-        warn "UDP ${port} 已被占用，因 --allow-conflict 继续"
-      else
-        die "UDP ${port} 已被占用，请用 --port 更换（或加 --allow-conflict）"
-      fi
-    fi
-  fi
 }
 
 check_apt_lock() {
@@ -122,17 +130,42 @@ check_apt_lock() {
   fi
 }
 
+check_conflicts() {
+  local port="$1" tun_addr="$2" tun4 prefix proc_info
+  tun4="${tun_addr%%,*}"
+  prefix="${tun4%.*}"
+
+  if ip -4 route show 2>/dev/null | grep -qE "(^|[[:space:]])${prefix}\.[0-9]+/[0-9]+([[:space:]]|$)" \
+     && ! ip -4 route show dev tsub0 2>/dev/null | grep -qE "${prefix}\."; then
+    if [ "$ALLOW_CONFLICT" -eq 1 ]; then
+      warn "网段 ${prefix}.0/24 可能与现有路由冲突，因 --allow-conflict 继续"
+    else
+      die "网段 ${prefix}.0/24 与现有路由冲突，请用 --tun-addr 更换（或加 --allow-conflict）"
+    fi
+  fi
+
+  if command -v ss >/dev/null 2>&1; then
+    proc_info=$(ss -H -lunp "sport = :${port}" 2>/dev/null || true)
+    if [ -n "$proc_info" ]; then
+      if echo "$proc_info" | grep -q "tsubasa-tun"; then
+        warn "UDP ${port} 当前由现有 tsubasa-tun 占用，将执行原地升级/重启"
+      elif [ "$ALLOW_CONFLICT" -eq 1 ]; then
+        warn "UDP ${port} 已被其他进程占用，因 --allow-conflict 继续"
+      else
+        die "UDP ${port} 已被占用，请用 --port 更换（或加 --allow-conflict）"
+      fi
+    fi
+  fi
+}
+
+# -------- 核心动作 --------
 print_link() {
   local pw port hop sni look name ip q tun t4 tc
   pw=$(env_get TSUBASA_PASSWORD); port=$(env_get YAMABIKO_PORT); hop=$(env_get YAMABIKO_HOP)
   sni=$(env_get YAMABIKO_SNI); look=$(env_get YAMABIKO_LOOK); name=$(env_get YAMABIKO_NODE_NAME)
   [ -n "$pw" ] || die "没有 $ENV_FILE，先跑安装"
   [ -n "$port" ] || port=15300
-  ip=$(curl -4 -fsS --max-time 8 https://api.ipify.org 2>/dev/null || true)
-  if [ -z "$ip" ]; then
-    ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)
-  fi
-  [ -n "$ip" ] || ip="<公网IP>"
+  ip=$(detect_public_ip)
   if [ "$look" = "quic" ] && [ -n "$sni" ]; then q="look=quic&sni=$sni"; else q="obfs=quic"; fi
   if [ -n "$hop" ] && [ "$hop" != "off" ]; then q="$q&hop=$hop"; fi
   tun=$(env_get YAMABIKO_TUN_ADDR)
@@ -200,9 +233,9 @@ do_install() {
   local f="tsubasa-tun-$VER-linux-$arch" tmp
   tmp=$(mktemp -d)
   TMP_DIRS+=("$tmp")
-  info "下载 $f"
-  curl -fsSL --retry 3 --connect-timeout 15 -o "$tmp/$f" "$BIN_BASE/$f" || die "下载失败: $BIN_BASE/$f"
-  curl -fsSL --retry 3 --connect-timeout 15 -o "$tmp/sums" "$BIN_BASE/SHA256SUMS-$VER.txt" || die "下载校验文件失败"
+  info "下载 $f（IPv6 优先）"
+  curl_v6_first "$tmp/$f" "$BIN_BASE/$f" || die "下载失败: $BIN_BASE/$f"
+  curl_v6_first "$tmp/sums" "$BIN_BASE/SHA256SUMS-$VER.txt" || die "下载校验文件失败"
   ( cd "$tmp" && grep -F " $f" sums | sha256sum -c - >/dev/null ) || die "sha256 校验失败"
   chmod 0755 "$tmp/$f"
   "$tmp/$f" -version | head -1
@@ -211,7 +244,7 @@ do_install() {
     [ -f "$BIN" ] && cp -a "$BIN" "${BIN}.bak"
     install -m 0755 "$tmp/$f" "$BIN"
   else
-    echo "[dry-run] install $tmp/$f -> $BIN"
+    echo "${C_DIM}[dry-run] install $tmp/$f -> $BIN${C_RESET}"
   fi
 
   local pw="$PASSWORD"
@@ -259,7 +292,7 @@ EOF
   if [ "$DRY_RUN" -eq 0 ]; then
     atomic_write "$NETSH" 755 <<EOF
 #!/bin/sh
-# tsubasa-net: 端口跳跃重定向 + tsub0 FORWARD 放行（幂等；由 yamabiko-node-install.sh 生成）
+# tsubasa-net: 端口跳跃重定向 + tsub0 FORWARD 放行（幂等）
 PORT=$PORT
 PORTS=$portrange
 HOP="$hopt"
@@ -311,7 +344,7 @@ EOF
   run_cmd systemctl daemon-reload
   run_cmd systemctl enable "$SVC" >/dev/null 2>&1 || true
   if [ "$DRY_RUN" -eq 1 ]; then
-    echo "[dry-run] systemctl restart $SVC"
+    echo "${C_DIM}[dry-run] systemctl restart $SVC${C_RESET}"
     return 0
   fi
 
@@ -322,7 +355,7 @@ EOF
     sleep 0.5
   done
   if [ -z "$ok" ]; then
-    echo "!! 服务没起来，尝试回滚二进制并输出最近日志:" >&2
+    warn "服务未正常启动，尝试回滚二进制并输出日志:"
     if [ -f "${BIN}.bak" ]; then
       mv -f "${BIN}.bak" "$BIN"
       systemctl restart "$SVC" 2>/dev/null || true
@@ -339,23 +372,26 @@ EOF
   fi
 
   echo
-  info "部署完成: $SVC active, UDP $listenpart, 伪装 $LOOK, 跳跃 $HOP, 网卡 $WAN_IF, tun $TUN_ADDR"
-  info "分享链接:"
+  ok "部署完成: $SVC active | UDP $listenpart | 伪装 $LOOK | 跳跃 $HOP | 网卡 $WAN_IF | tun $TUN_ADDR"
+  echo "${C_BOLD}分享链接:${C_RESET}"
   print_link
 }
 
 do_status() {
   as_root
-  systemctl is-active "$SVC" || true
+  local state ip
+  state=$(systemctl is-active "$SVC" 2>/dev/null || true)
+  ip=$(detect_public_ip)
+  echo "${C_BOLD}服务状态:${C_RESET} ${state:-unknown}   ${C_BOLD}优选出口:${C_RESET} $ip"
   systemctl status "$SVC" --no-pager -n 5 2>/dev/null | head -12 || true
   ip -4 addr show tsub0 2>/dev/null | head -3 || echo "(没有 tsub0)"
-  [ -f "$ENV_FILE" ] && print_link
+  [ -f "$ENV_FILE" ] && { echo "${C_BOLD}分享链接:${C_RESET}"; print_link; }
 }
 
 rmdir_if_empty() {
   local d="$1"
   [ -d "$d" ] || return 0
-  rmdir "$d" 2>/dev/null && echo "已清理空目录: $d" || true
+  rmdir "$d" 2>/dev/null && ok "已清理空目录: $d" || true
 }
 
 do_uninstall() {
@@ -371,7 +407,9 @@ do_uninstall() {
   if [ -n "$port" ] && [ -n "$wan" ] && [ -n "$hop" ] && [ "$hop" != "off" ]; then
     run_cmd iptables -t nat -D PREROUTING -i "$wan" -p udp -m multiport --dports "${hop/-/:}" -j REDIRECT --to-ports "$port" 2>/dev/null || true
   fi
-  run_cmd nft delete table ip tsubasa_hop 2>/dev/null || true
+  if command -v nft >/dev/null 2>&1 && nft list table ip tsubasa_hop >/dev/null 2>&1; then
+    run_cmd nft delete table ip tsubasa_hop 2>/dev/null || true
+  fi
   run_cmd iptables -D FORWARD -i tsub0 -j ACCEPT 2>/dev/null || true
   run_cmd iptables -D FORWARD -o tsub0 -j ACCEPT 2>/dev/null || true
 
@@ -380,16 +418,13 @@ do_uninstall() {
     [ -n "$hop" ] && [ "$hop" != "off" ] && run_cmd ufw delete allow "${hop/-/:}"/udp 2>/dev/null || true
   fi
 
-  # 清理残留虚拟网卡
   if ip link show tsub0 >/dev/null 2>&1; then
     run_cmd ip link delete tsub0 2>/dev/null || true
   fi
 
-  # 清理文件与关联目录
   run_cmd rm -f "$UNIT" "$NETSH" "$BIN" "${BIN}.bak" "${BIN}.new"
   run_cmd rm -rf "$UNIT_DROPIN_DIR" "$ENV_DIR" "$STATE_DIR"
 
-  # 仅清理可能遗留的空目录（安全边界：不触碰系统根目录）
   if [ "$DRY_RUN" -eq 0 ]; then
     rmdir_if_empty "$UNIT_DROPIN_DIR"
     rmdir_if_empty "$ENV_DIR"
@@ -398,10 +433,65 @@ do_uninstall() {
 
   run_cmd systemctl daemon-reload
   run_cmd systemctl reset-failed "$SVC" 2>/dev/null || true
-  info "已彻底卸载 tsubasa-tun"
+  ok "已彻底卸载 tsubasa-tun"
+}
+
+# -------- 交互式菜单导航 --------
+show_menu() {
+  while true; do
+    local st ip name port
+    st=$(systemctl is-active "$SVC" 2>/dev/null || echo "inactive")
+    ip=$(detect_public_ip)
+    name=$(env_get YAMABIKO_NODE_NAME || true)
+    port=$(env_get YAMABIKO_PORT || true)
+
+    clear 2>/dev/null || true
+    echo "${C_BLUE}${C_BOLD}====================================================${C_RESET}"
+    echo "${C_BOLD}   Yamabiko / tsubasa 节点管理面板 (IPv6 优先)${C_RESET}"
+    echo "${C_BLUE}${C_BOLD}====================================================${C_RESET}"
+    echo "  服务: ${C_GREEN}${st}${C_RESET}  |  节点: ${name:-未安装}  |  端口: ${port:--}"
+    echo "  出口: ${C_CYAN}${ip}${C_RESET}"
+    echo "----------------------------------------------------"
+    echo "  1) 安装 / 原地升级节点"
+    echo "  2) 自定义参数安装（端口 / HOP / SNI / TUN）"
+    echo "  3) 查看运行状态"
+    echo "  4) 导出分享链接（IPv6 优先）"
+    echo "  5) 预检演练（--dry-run）"
+    echo "  6) 彻底卸载（含 UFW 规则清理可选）"
+    echo "  0) 退出"
+    echo "----------------------------------------------------"
+    read -r -p "请选择 [0-6]: " choice
+
+    case "$choice" in
+      1) ALLOW_CONFLICT=1; do_install; read -r -p "按回车继续..." _ ;;
+      2)
+        read -r -p "节点名 [留空沿用]: " NAME
+        read -r -p "UDP 端口 [默认 15300]: " PORT
+        read -r -p "HOP 范围 [默认 15000-15999 / off]: " HOP
+        read -r -p "伪装域名 SNI [默认 www.cloudflare.com]: " SNI
+        read -r -p "TUN 地址 [默认 10.9.0.1/24]: " TUN_ADDR
+        ALLOW_CONFLICT=1; do_install
+        NAME=""; PORT=""; HOP=""; SNI=""; TUN_ADDR=""
+        read -r -p "按回车继续..." _
+        ;;
+      3) do_status; read -r -p "按回车继续..." _ ;;
+      4) as_root; print_link; read -r -p "按回车继续..." _ ;;
+      5) DRY_RUN=1; ALLOW_CONFLICT=1; do_install; DRY_RUN=0; read -r -p "按回车继续..." _ ;;
+      6)
+        read -r -p "是否同时清理 UFW 放行规则？[y/N]: " fw_ans
+        case "$fw_ans" in [yY]*) PURGE_FW=1 ;; *) PURGE_FW=0 ;; esac
+        read -r -p "确认彻底卸载 tsubasa-tun？[y/N]: " ans
+        case "$ans" in [yY]*) do_uninstall ;; *) echo "已取消" ;; esac
+        read -r -p "按回车继续..." _
+        ;;
+      0) exit 0 ;;
+      *) warn "无效选项"; sleep 1 ;;
+    esac
+  done
 }
 
 while [ $# -gt 0 ]; do
+  HAS_CLI_ARGS=1
   case "$1" in
     --name) NAME="${2:?}"; shift 2 ;;
     --port) PORT="${2:?}"; shift 2 ;;
@@ -417,14 +507,21 @@ while [ $# -gt 0 ]; do
     --status) ACTION=status; shift ;;
     --link) ACTION=link; shift ;;
     --uninstall) ACTION=uninstall; shift ;;
-    -h|--help) sed -n '2,25p' "$0" 2>/dev/null || true; exit 0 ;;
+    -h|--help) sed -n '2,12p' "$0" 2>/dev/null || true; exit 0 ;;
     *) die "未知参数: $1（--help 看用法）" ;;
   esac
 done
 
-case "$ACTION" in
-  install) do_install ;;
-  status) do_status ;;
-  link) as_root; print_link ;;
-  uninstall) do_uninstall ;;
-esac
+if [ -n "$ACTION" ]; then
+  case "$ACTION" in
+    status) do_status ;;
+    link) as_root; print_link ;;
+    uninstall) do_uninstall ;;
+  esac
+elif [ "$HAS_CLI_ARGS" -eq 1 ]; then
+  do_install
+elif [ -t 0 ] && [ -t 1 ]; then
+  show_menu
+else
+  do_install
+fi
