@@ -2,8 +2,9 @@
 # yamabiko-node-install.sh — 一键在 Debian/Ubuntu（systemd）VPS 部署 tsubasa (Yamabiko) 节点
 #
 # 用法:
-#   bash yamabiko-node-install.sh                     # 交互式菜单（TTY）或默认安装
+#   bash yamabiko-node-install.sh                          # 交互式菜单（TTY）或默认安装
 #   bash yamabiko-node-install.sh [选项]
+#   bash yamabiko-node-install.sh --upgrade | --reinstall  # 原地升级 / 强制重装
 #   bash yamabiko-node-install.sh --status | --link | --uninstall [--purge-fw] [--dry-run]
 #
 # 选项:
@@ -15,6 +16,8 @@
 #   --tun-addr CIDR     节点 TUN 内网地址，默认 10.9.0.1/24；可逗号加 IPv6[cite: 1]
 #   --password PW       连接密钥，默认随机（重跑保留原有密钥）[cite: 1]
 #   --wan-if IF         WAN 网卡，默认取默认路由的网卡[cite: 1]
+#   --upgrade           已安装时原地升级二进制并保留现有配置
+#   --reinstall         已安装时强制覆盖重装
 #   --allow-conflict    允许在检测到外部网段/端口冲突时继续（默认安全中止）
 #   --purge-fw          卸载时尝试移除本脚本添加的 UFW 放行规则
 #   --dry-run           仅做预检与动作预览，不修改系统
@@ -30,10 +33,12 @@ UNIT_DROPIN_DIR=/etc/systemd/system/tsubasa-tun.service.d
 BIN=/usr/local/bin/tsubasa-tun
 NETSH=/usr/local/bin/tsubasa-net.sh
 STATE_DIR=/var/lib/tsubasa-tun
+SYSCTL_FILE=/etc/sysctl.d/99-tsubasa-tun.conf
 SVC=tsubasa-tun.service
 
 NAME=""; PORT=""; HOP=""; SNI=""; LOOK=""; PASSWORD=""; WAN_IF=""; TUN_ADDR=""
 ALLOW_CONFLICT=0; PURGE_FW=0; DRY_RUN=0
+UPGRADE=0; REINSTALL=0
 ACTION=""
 HAS_CLI_ARGS=0
 
@@ -61,6 +66,7 @@ info() { echo "${C_CYAN}==>${C_RESET} ${C_BOLD}$*${C_RESET}"; }
 ok()   { echo "${C_GREEN}✔${C_RESET} $*"; }
 as_root() { [ "$(id -u)" -eq 0 ] || die "需要 root 运行（sudo bash $0）"; }
 env_get() { sed -n "s/^$1=//p" "$ENV_FILE" 2>/dev/null | head -1; }
+is_installed() { [ -f "$UNIT" ] && [ -f "$ENV_FILE" ] && [ -f "$BIN" ]; }
 
 run_cmd() {
   if [ "$DRY_RUN" -eq 1 ]; then
@@ -81,7 +87,6 @@ atomic_write() {
 # -------- IPv6 优先探测与下载辅助 --------
 detect_public_ip() {
   local v6="" v4=""
-  # 1. 优先探测公网 IPv6（过滤 loopback / link-local / ULA）
   v6=$(curl -6 -fsS --max-time 5 https://api64.ipify.org 2>/dev/null || true)
   case "$v6" in
     *:*)
@@ -100,7 +105,6 @@ detect_public_ip() {
     return 0
   fi
 
-  # 2. 回退 IPv4
   v4=$(curl -4 -fsS --max-time 6 https://api.ipify.org 2>/dev/null || true)
   if [ -z "$v4" ]; then
     v4=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)
@@ -149,7 +153,6 @@ check_conflicts() {
   tun4="${tun_addr%%,*}"
   prefix="${tun4%.*}"
 
-  # 检查已有非 tsub0 的同网段路由
   if ip -4 route show 2>/dev/null | grep -qE "(^|[[:space:]])${prefix}\.[0-9]+/[0-9]+([[:space:]]|$)" \
      && ! ip -4 route show dev tsub0 2>/dev/null | grep -qE "${prefix}\."; then
     if [ "$ALLOW_CONFLICT" -eq 1 ]; then
@@ -159,7 +162,6 @@ check_conflicts() {
     fi
   fi
 
-  # 检查 UDP 端口占用（自动放行 tsubasa-tun 自身，拦截其他业务进程）
   if command -v ss >/dev/null 2>&1; then
     proc_info=$(ss -H -lunp "sport = :${port}" 2>/dev/null || true)
     if [ -n "$proc_info" ]; then
@@ -172,6 +174,29 @@ check_conflicts() {
       fi
     fi
   fi
+}
+
+apply_sysctl_tuning() {
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "${C_DIM}[dry-run] 写入并应用 $SYSCTL_FILE（UDP 缓冲 + BBR + 转发）${C_RESET}"
+    return 0
+  fi
+  local cc_cfg=""
+  if [ -r /proc/sys/net/ipv4/tcp_available_congestion_control ] \
+     && grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+    cc_cfg=$'net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n'
+  fi
+  atomic_write "$SYSCTL_FILE" 644 <<EOF
+# Managed by yamabiko-node-install.sh — UDP/QUIC 抗丢包与稳定性调优
+net.ipv4.ip_forward = 1
+net.ipv6.conf.all.forwarding = 1
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.core.rmem_default = 2621440
+net.core.wmem_default = 2621440
+${cc_cfg}
+EOF
+  sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1 || true
 }
 
 # -------- 核心动作 --------
@@ -197,6 +222,16 @@ do_install() {
   as_root
   command -v systemctl >/dev/null 2>&1 || die "没有 systemd（容器环境请用 docker 配方）"
   [ -d /etc/apt ] || die "这个脚本只面向 Debian/Ubuntu"
+
+  # 防重复安装保护
+  if is_installed && [ "$UPGRADE" -eq 0 ] && [ "$REINSTALL" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
+    warn "检测到节点已安装（$SVC / $ENV_FILE 已存在），已阻止重复安装。"
+    echo "  如需原地升级并保留密钥配置: bash $0 --upgrade"
+    echo "  如需强制覆盖重装:           bash $0 --reinstall"
+    echo "  如需查看当前状态与链接:     bash $0 --status"
+    exit 1
+  fi
+
   check_tun_device
 
   local arch
@@ -217,7 +252,7 @@ do_install() {
     run_cmd env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${need[@]}"
   fi
 
-  if [ -f "$ENV_FILE" ]; then
+  if [ -f "$ENV_FILE" ] && [ "$REINSTALL" -eq 0 ]; then
     [ -n "$NAME" ] || NAME=$(env_get YAMABIKO_NODE_NAME || true)
     [ -n "$PORT" ] || PORT=$(env_get YAMABIKO_PORT || true)
     [ -n "$HOP" ] || HOP=$(env_get YAMABIKO_HOP || true)
@@ -245,6 +280,7 @@ do_install() {
   esac
 
   check_conflicts "$PORT" "$TUN_ADDR"
+  apply_sysctl_tuning
 
   local f="tsubasa-tun-$VER-linux-$arch" tmp
   tmp=$(mktemp -d)
@@ -265,7 +301,7 @@ do_install() {
 
   local pw="$PASSWORD"
   if [ -z "$pw" ]; then
-    if [ -f "$ENV_FILE" ] && grep -q '^TSUBASA_PASSWORD=' "$ENV_FILE"; then
+    if [ -f "$ENV_FILE" ] && [ "$REINSTALL" -eq 0 ] && grep -q '^TSUBASA_PASSWORD=' "$ENV_FILE"; then
       pw=$(env_get TSUBASA_PASSWORD)
     else
       pw=$(od -An -tx1 -N12 /dev/urandom | tr -d ' \n')
@@ -332,6 +368,7 @@ Description=tsubasa TUN VPN (Yamabiko node $NAME)
 Documentation=https://github.com/AFK-in-RL/tsubasa
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec
@@ -339,7 +376,7 @@ EnvironmentFile=$ENV_FILE
 ExecStartPre=$NETSH
 ExecStart=$BIN \$TSUBASA_FLAGS
 Restart=on-failure
-RestartSec=5s
+RestartSec=3s
 KillSignal=SIGTERM
 TimeoutStopSec=20s
 LimitNOFILE=1048576
@@ -371,7 +408,7 @@ EOF
     sleep 0.5
   done
   if [ -z "$ok" ]; then
-    warn "服务未正常启动，尝试回滚二进制并输出最近日志:"
+    warn "服务未正常启动，尝试回滚二进制并输出日志:"
     if [ -f "${BIN}.bak" ]; then
       mv -f "${BIN}.bak" "$BIN"
       systemctl restart "$SVC" 2>/dev/null || true
@@ -420,7 +457,6 @@ do_uninstall() {
   run_cmd systemctl stop "$SVC" 2>/dev/null || true
   run_cmd systemctl disable "$SVC" 2>/dev/null || true
 
-  # 清理 iptables 规则（含兼容历史多条重复规则）
   if [ -n "$port" ] && [ -n "$wan" ] && [ -n "$hop" ] && [ "$hop" != "off" ]; then
     while iptables -t nat -C PREROUTING -i "$wan" -p udp -m multiport --dports "${hop/-/:}" -j REDIRECT --to-ports "$port" 2>/dev/null; do
       run_cmd iptables -t nat -D PREROUTING -i "$wan" -p udp -m multiport --dports "${hop/-/:}" -j REDIRECT --to-ports "$port" 2>/dev/null || break
@@ -432,33 +468,27 @@ do_uninstall() {
     done
   done
 
-  # 安全清理专属 nftables 表
-  if command -v nft >/dev/null 2>&1; then
-    if nft list table ip tsubasa_hop >/dev/null 2>&1; then
-      run_cmd nft delete table ip tsubasa_hop 2>/dev/null || true
-    fi
+  if command -v nft >/dev/null 2>&1 && nft list table ip tsubasa_hop >/dev/null 2>&1; then
+    run_cmd nft delete table ip tsubasa_hop 2>/dev/null || true
   fi
 
-  # 可选清理 UFW 放行规则
   if [ "$PURGE_FW" -eq 1 ] && command -v ufw >/dev/null 2>&1; then
     [ -n "$port" ] && run_cmd ufw delete allow "$port"/udp 2>/dev/null || true
     [ -n "$hop" ] && [ "$hop" != "off" ] && run_cmd ufw delete allow "${hop/-/:}"/udp 2>/dev/null || true
   fi
 
-  # 清理残留虚拟网卡
   if ip link show tsub0 >/dev/null 2>&1; then
     run_cmd ip link delete tsub0 2>/dev/null || true
   fi
 
-  # 清理文件与关联目录
-  run_cmd rm -f "$UNIT" "$NETSH" "$BIN" "${BIN}.bak" "${BIN}.new"
+  run_cmd rm -f "$UNIT" "$NETSH" "$BIN" "${BIN}.bak" "${BIN}.new" "$SYSCTL_FILE"
   run_cmd rm -rf "$UNIT_DROPIN_DIR" "$ENV_DIR" "$STATE_DIR"
 
-  # 仅向上安全回收确认为空的关联目录
   if [ "$DRY_RUN" -eq 0 ]; then
     rmdir_if_empty "$UNIT_DROPIN_DIR"
     rmdir_if_empty "$ENV_DIR"
     rmdir_if_empty "$STATE_DIR"
+    sysctl --system >/dev/null 2>&1 || true
   fi
 
   run_cmd systemctl daemon-reload
@@ -482,31 +512,31 @@ show_menu() {
     echo "  服务: ${C_GREEN}${st}${C_RESET}  |  节点: ${name:-未安装}  |  端口: ${port:--}"
     echo "  出口: ${C_CYAN}${ip}${C_RESET}"
     echo "----------------------------------------------------"
-    echo "  1) 安装 / 原地升级节点"
-    echo "  2) 自定义参数安装（端口 / HOP / SNI / TUN）"
+    echo "  1) 安装 / 原地升级（保留密钥配置）"
+    echo "  2) 自定义参数重装（端口 / HOP / SNI / TUN）"
     echo "  3) 查看运行状态"
     echo "  4) 导出分享链接（IPv6 优先）"
     echo "  5) 预检演练（--dry-run）"
-    echo "  6) 彻底卸载（含 UFW 规则清理可选）"
+    echo "  6) 彻底卸载（含 sysctl / 防火墙 / 空目录清理）"
     echo "  0) 退出"
     echo "----------------------------------------------------"
     read -r -p "请选择 [0-6]: " choice
 
     case "$choice" in
-      1) do_install; read -r -p "按回车继续..." _ ;;
+      1) UPGRADE=1; do_install; UPGRADE=0; read -r -p "按回车继续..." _ ;;
       2)
         read -r -p "节点名 [留空沿用]: " NAME
         read -r -p "UDP 端口 [默认 15300]: " PORT
         read -r -p "HOP 范围 [默认 15000-15999 / off]: " HOP
         read -r -p "伪装域名 SNI [默认 www.cloudflare.com]: " SNI
         read -r -p "TUN 地址 [默认 10.9.0.1/24]: " TUN_ADDR
-        do_install
+        REINSTALL=1; do_install; REINSTALL=0
         NAME=""; PORT=""; HOP=""; SNI=""; TUN_ADDR=""
         read -r -p "按回车继续..." _
         ;;
       3) do_status; read -r -p "按回车继续..." _ ;;
       4) as_root; print_link; read -r -p "按回车继续..." _ ;;
-      5) DRY_RUN=1; do_install; DRY_RUN=0; read -r -p "按回车继续..." _ ;;
+      5) DRY_RUN=1; UPGRADE=1; do_install; DRY_RUN=0; UPGRADE=0; read -r -p "按回车继续..." _ ;;
       6)
         read -r -p "是否同时清理 UFW 放行规则？[y/N]: " fw_ans
         case "$fw_ans" in [yY]*) PURGE_FW=1 ;; *) PURGE_FW=0 ;; esac
@@ -531,13 +561,15 @@ while [ $# -gt 0 ]; do
     --password) PASSWORD="${2:?}"; shift 2 ;;
     --wan-if) WAN_IF="${2:?}"; shift 2 ;;
     --tun-addr) TUN_ADDR="${2:?}"; shift 2 ;;
+    --upgrade) UPGRADE=1; shift ;;
+    --reinstall) REINSTALL=1; shift ;;
     --allow-conflict) ALLOW_CONFLICT=1; shift ;;
     --purge-fw) PURGE_FW=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --status) ACTION=status; shift ;;
     --link) ACTION=link; shift ;;
     --uninstall) ACTION=uninstall; shift ;;
-    -h|--help) sed -n '2,22p' "$0" 2>/dev/null || true; exit 0 ;;
+    -h|--help) sed -n '2,25p' "$0" 2>/dev/null || true; exit 0 ;;
     *) die "未知参数: $1（--help 看用法）" ;;
   esac
 done
