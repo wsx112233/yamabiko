@@ -267,7 +267,8 @@ do_install() {
   [ -n "$SNI" ] || SNI=www.cloudflare.com
   [ -n "$LOOK" ] || LOOK=quic
   [ -n "$TUN_ADDR" ] || TUN_ADDR=10.9.0.1/24
-  [ -n "$WAN_IF" ] || WAN_IF=$(ip -4 route show default | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  [ -n "$WAN_IF" ] || WAN_IF=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  [ -n "$WAN_IF" ] || WAN_IF=$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
   [ -n "$WAN_IF" ] || die "找不到默认路由网卡，用 --wan-if 指定"
   ip link show "$WAN_IF" >/dev/null 2>&1 || die "网卡不存在: $WAN_IF"
 
@@ -344,7 +345,7 @@ EOF
   if [ "$DRY_RUN" -eq 0 ]; then
     atomic_write "$NETSH" 755 <<EOF
 #!/bin/sh
-# tsubasa-net: 端口跳跃重定向 + tsub0 FORWARD 放行（幂等；由 yamabiko-node-install.sh 生成）
+# tsubasa-net: 端口跳跃重定向 + tsub0 FORWARD 放行（IPv4/IPv6 幂等；由 yamabiko-node-install.sh 生成）
 PORT=$PORT
 PORTS=$portrange
 HOP="$hopt"
@@ -352,15 +353,27 @@ HOPN="$hopn"
 WAN_IF="$WAN_IF"
 if [ -n "\$HOP" ]; then
   if command -v nft >/dev/null 2>&1; then
-    nft delete table ip tsubasa_hop 2>/dev/null || true
-    printf 'table ip tsubasa_hop {\n\tchain prerouting {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n\t\tiifname "%s" udp dport %s counter redirect to :%s comment "tsubasa-tun"\n\t}\n}\n' "\$WAN_IF" "\$HOPN" "\$PORTS" | nft -f -
+    # Both families: the share link prefers IPv6, so the hop range must be
+    # redirected there too (nft "table ip" alone only matches IPv4).
+    for fam in ip ip6; do
+      nft delete table \$fam tsubasa_hop 2>/dev/null || true
+    done
+    for fam in ip ip6; do
+      printf 'table %s tsubasa_hop {\n\tchain prerouting {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n\t\tiifname "%s" udp dport %s counter redirect to :%s comment "tsubasa-tun"\n\t}\n}\n' "\$fam" "\$WAN_IF" "\$HOPN" "\$PORTS" | nft -f -
+    done
   else
-    iptables -t nat -C PREROUTING -i "\$WAN_IF" -p udp -m multiport --dports "\$HOP" -j REDIRECT --to-ports "\$PORT" 2>/dev/null \\
-      || iptables -t nat -A PREROUTING -i "\$WAN_IF" -p udp -m multiport --dports "\$HOP" -j REDIRECT --to-ports "\$PORT"
+    for ipt in iptables ip6tables; do
+      command -v "\$ipt" >/dev/null 2>&1 || continue
+      "\$ipt" -t nat -C PREROUTING -i "\$WAN_IF" -p udp -m multiport --dports "\$HOP" -j REDIRECT --to-ports "\$PORT" 2>/dev/null \\
+        || "\$ipt" -t nat -A PREROUTING -i "\$WAN_IF" -p udp -m multiport --dports "\$HOP" -j REDIRECT --to-ports "\$PORT"
+    done
   fi
 fi
-iptables -C FORWARD -i tsub0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i tsub0 -j ACCEPT
-iptables -C FORWARD -o tsub0 -j ACCEPT 2>/dev/null || iptables -I FORWARD 2 -o tsub0 -j ACCEPT
+for ipt in iptables ip6tables; do
+  command -v "\$ipt" >/dev/null 2>&1 || continue
+  "\$ipt" -C FORWARD -i tsub0 -j ACCEPT 2>/dev/null || "\$ipt" -I FORWARD 1 -i tsub0 -j ACCEPT
+  "\$ipt" -C FORWARD -o tsub0 -j ACCEPT 2>/dev/null || "\$ipt" -I FORWARD 2 -o tsub0 -j ACCEPT
+done
 EOF
     atomic_write "$UNIT" 644 <<EOF
 [Unit]
@@ -458,18 +471,28 @@ do_uninstall() {
   run_cmd systemctl disable "$SVC" 2>/dev/null || true
 
   if [ -n "$port" ] && [ -n "$wan" ] && [ -n "$hop" ] && [ "$hop" != "off" ]; then
-    while iptables -t nat -C PREROUTING -i "$wan" -p udp -m multiport --dports "${hop/-/:}" -j REDIRECT --to-ports "$port" 2>/dev/null; do
-      run_cmd iptables -t nat -D PREROUTING -i "$wan" -p udp -m multiport --dports "${hop/-/:}" -j REDIRECT --to-ports "$port" 2>/dev/null || break
+    for ipt in iptables ip6tables; do
+      command -v "$ipt" >/dev/null 2>&1 || continue
+      while "$ipt" -t nat -C PREROUTING -i "$wan" -p udp -m multiport --dports "${hop/-/:}" -j REDIRECT --to-ports "$port" 2>/dev/null; do
+        run_cmd "$ipt" -t nat -D PREROUTING -i "$wan" -p udp -m multiport --dports "${hop/-/:}" -j REDIRECT --to-ports "$port" 2>/dev/null || break
+      done
     done
   fi
-  for dir in -i -o; do
-    while iptables -C FORWARD "$dir" tsub0 -j ACCEPT 2>/dev/null; do
-      run_cmd iptables -D FORWARD "$dir" tsub0 -j ACCEPT 2>/dev/null || break
+  for ipt in iptables ip6tables; do
+    command -v "$ipt" >/dev/null 2>&1 || continue
+    for dir in -i -o; do
+      while "$ipt" -C FORWARD "$dir" tsub0 -j ACCEPT 2>/dev/null; do
+        run_cmd "$ipt" -D FORWARD "$dir" tsub0 -j ACCEPT 2>/dev/null || break
+      done
     done
   done
 
-  if command -v nft >/dev/null 2>&1 && nft list table ip tsubasa_hop >/dev/null 2>&1; then
-    run_cmd nft delete table ip tsubasa_hop 2>/dev/null || true
+  if command -v nft >/dev/null 2>&1; then
+    for fam in ip ip6; do
+      if nft list table "$fam" tsubasa_hop >/dev/null 2>&1; then
+        run_cmd nft delete table "$fam" tsubasa_hop 2>/dev/null || true
+      fi
+    done
   fi
 
   if [ "$PURGE_FW" -eq 1 ] && command -v ufw >/dev/null 2>&1; then
