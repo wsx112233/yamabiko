@@ -25,7 +25,7 @@
 set -euo pipefail
 
 BIN_BASE="${YAMABIKO_BIN_BASE:-https://dl.1122275.xyz/yamabiko-node}"
-VER="300.07"
+VER="310.29"
 ENV_DIR=/etc/tsubasa
 ENV_FILE="$ENV_DIR/tun.env"
 UNIT=/etc/systemd/system/tsubasa-tun.service
